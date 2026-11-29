@@ -1295,7 +1295,9 @@ window.CLOUD_CONFIG = {
   const PIPER_VOICES = "https://huggingface.co/diffusionstudio/piper-voices/resolve/main";
   // which built-in voice each setting uses
   const EN = { "female-smooth": "af_heart", "female-deep": "bf_emma", "male-deep": "am_fenrir", "male-smooth": "am_michael" };
-  const OTHER = {
+  const OTHER = {   // Piper voices; English ones are used instead of Kokoro on computers without a usable graphics chip (Kokoro is too slow there)
+    en: { "female-smooth": "en/en_GB/cori/medium/en_GB-cori-medium", "female-deep": "en/en_GB/alba/medium/en_GB-alba-medium",
+      "male-deep": "en/en_GB/alan/medium/en_GB-alan-medium", "male-smooth": "en/en_GB/northern_english_male/medium/en_GB-northern_english_male-medium" },
     fr: { female: "fr/fr_FR/siwis/medium/fr_FR-siwis-medium", male: "fr/fr_FR/tom/medium/fr_FR-tom-medium" },
     es: { female: "es/es_MX/claude/high/es_MX-claude-high", male: "es/es_ES/davefx/medium/es_ES-davefx-medium" },
     de: { female: "de/de_DE/kerstin/low/de_DE-kerstin-low", male: "de/de_DE/thorsten/medium/de_DE-thorsten-medium" },
@@ -1341,6 +1343,11 @@ window.CLOUD_CONFIG = {
     if (kokoroP) return kokoroP;
     state.en = "loading"; state.error = ""; emit();
     kokoroP = (async () => {
+      // Kokoro needs a graphics chip (WebGPU) to keep up with the lesson; without one, English uses the lighter Piper voices
+      let gpu = false;
+      try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { /* no WebGPU */ }
+      if (!gpu) { state.enEngine = "piper"; state.device = "processor"; await loadOther("en", key2("en")); state.en = "ready"; emit(); return null; }
+      state.enEngine = "kokoro";
       let K;
       try { K = await import(KOKORO_URL); } catch { throw new Error("Couldn't download the natural voice. It needs the internet the first time."); }
       K.env.allowLocalModels = false;
@@ -1353,23 +1360,28 @@ window.CLOUD_CONFIG = {
           state.progress = a / b; state.mb = a / 1e6; state.totalMb = b / 1e6; emit();
         }
       };
-      let gpu = false;
-      try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch { /* no WebGPU */ }
-      if (gpu) {
-        try { kokoro = await K.KokoroTTS.from_pretrained(KOKORO_MODEL, { dtype: "fp32", device: "webgpu", progress_callback }); state.device = "graphics chip"; }
-        catch (e) { console.warn("Kokoro on WebGPU failed, using the processor", e); kokoro = null; }
-      }
-      if (!kokoro) { kokoro = await K.KokoroTTS.from_pretrained(KOKORO_MODEL, { dtype: "q8", device: "wasm", progress_callback }); state.device = "processor"; }
+      try { kokoro = await K.KokoroTTS.from_pretrained(KOKORO_MODEL, { dtype: "fp32", device: "webgpu", progress_callback }); state.device = "graphics chip"; }
+      catch (e) { console.warn("Kokoro on WebGPU failed", e); kokoroP = null; throw e; }
       state.en = "ready"; emit();
       return kokoro;
     })().catch((e) => { state.en = "error"; state.error = e.message || String(e); kokoroP = null; emit(); throw e; });
     return kokoroP;
   }
   async function sayEnglish(text, voice) {
-    const tts = kokoro || await loadEnglish();
-    const audio = await tts.generate(text, { voice, speed: 1 });
-    return audio.toBlob();
+    if (!kokoro) await loadEnglish();
+    if (state.enEngine === "piper") return sayOther(text, "en");
+    const audio = await kokoro.generate(text, { voice, speed: 1 });
+    // on some graphics chips the first few samples come out as huge spikes (a loud click): silence them,
+    // fade in, and bring every voice up to the same loudness
+    const d = audio.audio;
+    let pk = 0;
+    for (let i = 0; i < d.length; i++) { const x = d[i]; if (!Number.isFinite(x) || Math.abs(x) > 1) d[i] = 0; else if (Math.abs(x) > pk) pk = Math.abs(x); }
+    for (let i = 0; i < Math.min(480, d.length); i++) d[i] *= i / 480;
+    const g = pk > 0.01 ? Math.min(3, 0.9 / pk) : 1;
+    if (g !== 1) for (let i = 0; i < d.length; i++) d[i] *= g;
+    return wav(d, audio.sampling_rate || 24000);
   }
+  function key2(l) { const p = prefs(); return l === "en" ? p.gender + "-" + p.tone : p.gender; }
 
   // ---------------------------------------------------------------- Piper (French, Spanish, German)
   let ortP = null, piperModP = null;
@@ -1383,8 +1395,8 @@ window.CLOUD_CONFIG = {
       document.head.appendChild(s);
     });
   }
-  function loadOther(lang, gender) {
-    const path = OTHER[lang][gender], key = lang + "-" + gender;
+  function loadOther(lang, which) {
+    const path = OTHER[lang][which], key = lang + "-" + which;
     if (sessions[key]) return sessions[key];
     state.other[key] = "loading"; emit();
     return sessions[key] = (async () => {
@@ -1414,8 +1426,8 @@ window.CLOUD_CONFIG = {
     for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, samples[i])) * 32767, true);
     return new Blob([v.buffer], { type: "audio/wav" });
   }
-  async function sayOther(text, lang, gender) {
-    const { cfg, session } = await loadOther(lang, gender);
+  async function sayOther(text, lang) {
+    const { cfg, session } = await loadOther(lang, key2(lang));
     const ids = await phonemeIds(text, cfg.espeak.voice), ort = window.ort;
     const inf = cfg.inference || {}, feeds = {
       input: new ort.Tensor("int64", BigInt64Array.from(ids.map(BigInt)), [1, ids.length]),
@@ -1433,7 +1445,7 @@ window.CLOUD_CONFIG = {
     const p = prefs(), l = (lang || "en").slice(0, 2).toLowerCase();
     const key = [l, p.gender, p.tone, text].join("|");
     if (clips.has(key)) return clips.get(key);
-    const job = (l === "en" ? sayEnglish(text, EN[p.gender + "-" + p.tone]) : OTHER[l] ? sayOther(text, l, p.gender) : Promise.reject(new Error("No natural voice for " + l)));
+    const job = (l === "en" ? sayEnglish(text, EN[p.gender + "-" + p.tone]) : OTHER[l] ? sayOther(text, l) : Promise.reject(new Error("No natural voice for " + l)));
     clips.set(key, job);
     job.catch(() => clips.delete(key));
     if (clips.size > 400) clips.delete(clips.keys().next().value);
@@ -1441,10 +1453,15 @@ window.CLOUD_CONFIG = {
   }
   function ready(lang) {
     const l = (lang || "en").slice(0, 2).toLowerCase(), p = prefs();
-    return l === "en" ? state.en === "ready" : state.other[l + "-" + p.gender] === "ready";
+    if (l === "en") return state.en === "ready" && (state.enEngine !== "piper" || state.other["en-" + key2("en")] === "ready");
+    return state.other[l + "-" + key2(l)] === "ready";
   }
   function has(lang) { const l = (lang || "en").slice(0, 2).toLowerCase(); return l === "en" || !!OTHER[l]; }
-  function warm(lang) { const l = (lang || "en").slice(0, 2).toLowerCase(); return (l === "en" ? loadEnglish() : loadOther(l, prefs().gender)).catch(() => {}); }
+  function warm(lang) {
+    const l = (lang || "en").slice(0, 2).toLowerCase();
+    const job = l === "en" ? loadEnglish().then(() => state.enEngine === "piper" && loadOther("en", key2("en"))) : loadOther(l, key2(l));
+    return job.catch(() => {});
+  }
 
   // the little settings panel used by the video lessons (and anywhere else that speaks)
   function panelHtml() {
@@ -1458,11 +1475,11 @@ window.CLOUD_CONFIG = {
   function statusText(lang) {
     const p = prefs();
     if (p.engine === "device") return "Using your device's own voice.";
-    const l = (lang || "en").slice(0, 2), key = l + "-" + p.gender, st = l === "en" ? state.en : state.other[key];
+    const l = (lang || "en").slice(0, 2), st = l === "en" ? (state.enEngine === "piper" && state.en === "ready" ? state.other["en-" + key2("en")] : state.en) : state.other[l + "-" + key2(l)];
     if (st === "ready") return "Natural voice ready" + (l === "en" && state.device ? ` (running on your ${state.device})` : "") + ".";
     if (st === "loading") return state.totalMb ? `Downloading the natural voice, once only: ${Math.round(state.mb)} of ${Math.round(state.totalMb)} MB. Your device's voice is used until it's ready.` : "Getting the natural voice ready…";
     if (st === "error") return `Natural voice unavailable (${state.error}). Using your device's voice.`;
-    return "The natural voice downloads once (about 90 MB, or ~330 MB to run on a graphics chip) the first time you press play, then works offline.";
+    return "The natural voice downloads once the first time you press play (about 330 MB, or 60 MB on computers without a graphics chip), then works offline.";
   }
   function wirePanel(root, lang, onChange) {
     const paint = () => {
