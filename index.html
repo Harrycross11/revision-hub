@@ -1342,8 +1342,16 @@ async function localEngine() {
     catch { throw new Error("Couldn't download Revision Hub AI. Check your internet connection (it's only needed the first time)."); }
     // The Cache API isn't available to pages opened straight from a file, so use IndexedDB there.
     const appConfig = { ...webllm.prebuiltAppConfig, cacheBackend: location.protocol === "file:" ? "indexeddb" : "cache" };
-    return webllm.CreateMLCEngine(model, { appConfig, initProgressCallback: (r) => aiProgress(
-      r.progress < 1 ? `Getting Revision Hub AI ready (the first time downloads it, then it's saved on this device): ${Math.round(r.progress * 100)}%` : "Revision Hub AI is ready.", r.progress) });
+    return webllm.CreateMLCEngine(model, { appConfig, initProgressCallback: (r) => {
+      // WebLLM's own text says how many MB have arrived; the percentage alone sits at 0% for a while, which looks stuck.
+      const mb = /(\d+)MB fetched/.exec(r.text || "")?.[1], secs = /(\d+) secs elapsed/.exec(r.text || "")?.[1];
+      const loading = /loading model from cache|shader|gpu/i.test(r.text || "");
+      aiProgress(r.progress >= 1 ? "Revision Hub AI is ready."
+        : loading ? `Loading Revision Hub AI onto your graphics chip: ${Math.round(r.progress * 100)}%`
+        : `Downloading Revision Hub AI (only the first time, then it's saved on this device): ${Math.round(r.progress * 100)}%` +
+          (mb ? `, ${mb} MB so far` : ", starting") + (secs ? ` (${Math.floor(secs / 60)} min ${secs % 60} s)` : "") +
+          ". This can take 10 to 20 minutes on normal Wi-Fi. Keep this tab open.", r.progress);
+    } });
   })();
   try { S.llm = await S.llmLoading; }
   catch (e) { S.llmLoading = null; aiProgress(null); throw new Error(/memory|device|gpu|adapter/i.test(e.message) ? "This device doesn't have enough graphics memory for that model. Try the Lite model in Settings." : e.message); }
@@ -4111,7 +4119,8 @@ function aiSettingsHtml() {
     <label class="check"><input type="radio" name="aip" value="claude" ${local ? "" : "checked"}> <span><strong>Claude</strong>: much more accurate, needs a paid API key</span></label>
     ${local ? `<div style="margin-top:10px">
       <ul class="ul-tight small">
-        <li>It's a small AI that runs on your own laptop, so it's free and works offline once downloaded. It downloads once (you need Wi-Fi for that) and is then saved in this browser.</li>
+        <li>It's a small AI that runs on your own laptop, so it's free and works offline once downloaded. It downloads once (you need Wi-Fi for that, and it can take 10 to 20 minutes, so keep the tab open) and is then saved in this browser.</li>
+        <li>It's saved separately in each browser and for each way you open the site, so if you switch between the website and the file in your folder, it downloads again.</li>
         <li>It's much weaker than Claude: it gets facts wrong more often and its marking is rough. Always double-check what it says against your notes.</li>
         <li>It needs a recent Chrome or Edge on a laptop or desktop with a graphics chip (WebGPU). Phones and older laptops usually can't run it.</li></ul>
       ${gpu ? "" : `<p class="bad small">❌ This browser can't run Revision Hub AI because it doesn't support WebGPU. Try the latest Chrome or Edge, or use Claude instead.</p>`}
