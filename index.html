@@ -1374,10 +1374,11 @@ window.CLOUD_CONFIG = {
     // on some graphics chips the first few samples come out as huge spikes (a loud click): silence them,
     // fade in, and bring every voice up to the same loudness
     const d = audio.audio;
-    let pk = 0;
-    for (let i = 0; i < d.length; i++) { const x = d[i]; if (!Number.isFinite(x) || Math.abs(x) > 1) d[i] = 0; else if (Math.abs(x) > pk) pk = Math.abs(x); }
+    let pk = 0, ss = 0;
+    for (let i = 0; i < d.length; i++) { const x = d[i]; if (!Number.isFinite(x) || Math.abs(x) > 1) d[i] = 0; else { if (Math.abs(x) > pk) pk = Math.abs(x); ss += x * x; } }
     for (let i = 0; i < Math.min(480, d.length); i++) d[i] *= i / 480;
-    const g = pk > 0.01 ? Math.min(3, 0.9 / pk) : 1;
+    const rms = Math.sqrt(ss / Math.max(1, d.length));
+    const g = pk > 0.005 ? Math.min(0.95 / pk, 0.09 / Math.max(rms, 1e-4), 10) : 1;   // about as loud as the French voices
     if (g !== 1) for (let i = 0; i < d.length; i++) d[i] *= g;
     return wav(d, audio.sampling_rate || 24000);
   }
